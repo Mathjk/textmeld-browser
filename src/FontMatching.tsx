@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { downloadFont, getFontCatalog, previewFonts, previewFontSample, searchOnlineFonts, uploadFont } from './drafts'
+import { downloadFont, getFontCatalog, namedCandidates, previewFontSample, removeFont, searchOnlineFonts, uploadFont } from './browser/fonts'
+import { previewFonts } from './browser/font-previews'
+import type { Prepared } from './browser/types'
 import type { FontCandidate, FontCatalog, FontChoice, FontFace, FontPreviews, FontScript, LayoutChoice, OnlineFontPage } from './drafts'
 
 type Props = {
-  draftId?: string
-  editId?: string
+  prepared?: Prepared
   text: string
   chosen?: FontChoice
   layout?: LayoutChoice
@@ -33,7 +34,7 @@ function formatSize(bytes: number) {
   return kb < 1024 ? `${Math.ceil(kb)}\u00a0KB` : `${(kb / 1024).toFixed(1)}\u00a0MB`
 }
 
-export default function FontMatching({ draftId, editId, text, chosen, layout, texture, disabled, onChange }: Props) {
+export default function FontMatching({ prepared, text, chosen, layout, texture, disabled, onChange }: Props) {
   const [result, setResult] = useState<FontPreviews>()
   const [catalog, setCatalog] = useState<FontCatalog & { text: string }>()
   const [previewKey, setPreviewKey] = useState('')
@@ -52,8 +53,19 @@ export default function FontMatching({ draftId, editId, text, chosen, layout, te
   const active = useRef<AbortController | null>(null)
   const fontFile = useRef<HTMLInputElement>(null)
   const input = text.trim()
-  const current = JSON.stringify([input, layout, texture])
-  const inImage = Boolean(draftId && editId)
+  const current = JSON.stringify([input, layout, texture, !!prepared])
+  const inImage = Boolean(prepared)
+  const [suggested, setSuggested] = useState<Awaited<ReturnType<typeof namedCandidates>>>([])
+  useEffect(() => {
+    let cancelled = false
+    if (prepared?.candidates.length) {
+      void namedCandidates(prepared.candidates).then((items) => { if (!cancelled) setSuggested(items) }).catch(() => {})
+    }
+    return () => { cancelled = true }
+  }, [prepared, catalog])
+  useEffect(() => {
+    setManual(chosen)
+  }, [chosen?.family, chosen?.weight])
   const fonts = catalog?.fonts ?? []
   const matches = filterFonts(fonts, search)
   const query = search.trim()
@@ -118,14 +130,14 @@ export default function FontMatching({ draftId, editId, text, chosen, layout, te
     setLoading(font ? 'manual' : 'suggestions')
     setError('')
     try {
-      if (!(draftId && editId)) {
+      if (!prepared) {
         if (font) {
           const sample = await previewFontSample(input, font, controller.signal)
           if (!controller.signal.aborted) setManualPreview({ key: current, candidate: sample })
         }
         return
       }
-      const response = await previewFonts(draftId, editId, input, controller.signal, font, layout, texture)
+      const response = await previewFonts(prepared, input, controller.signal, font, layout, texture)
       if (controller.signal.aborted) return
       const { fonts, online, online_total, max_font_bytes } = response
       setCatalog({ fonts, online, online_total, max_font_bytes, text: input })
@@ -142,6 +154,20 @@ export default function FontMatching({ draftId, editId, text, chosen, layout, te
       if (active.current === controller) active.current = null
       if (!controller.signal.aborted) setLoading(undefined)
     }
+  }
+
+  async function remove(face: FontFace) {
+    if (!confirm('从此浏览器移除「' + face.label + '」？已应用的改动会保留，重新排版时需另选字体或再次添加。')) return
+    try {
+      await removeFont(face.id)
+      if (chosen?.family === face.id) onChange()
+      choose()
+      setCatalog({ ...await getFontCatalog(input), text: input })
+      setResult(undefined)
+      setOnlineRetry((attempt) => attempt + 1)
+      setMessage('已移除「' + face.label + '」。')
+      changeSearch('')
+    } catch { setError('移除失败，请检查本地存储。') }
   }
 
   async function add(source: File | string) {
@@ -167,7 +193,10 @@ export default function FontMatching({ draftId, editId, text, chosen, layout, te
       setOnline(undefined)
       setOnlineOpen(false)
       choose(face)
-      setMessage(`已添加「${face.label}」。`)
+      if (!face.missing?.length) {
+        onChange({ family: face.id, weight: face.default_weight ?? 400 })
+        setMessage('已添加并选用「' + face.label + '」。')
+      } else setMessage('已添加字体，但缺少部分字符。')
     } catch (cause) {
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法添加字体。')
     } finally {
@@ -179,10 +208,17 @@ export default function FontMatching({ draftId, editId, text, chosen, layout, te
   return <details className="font-matching" onToggle={(event) => {
     const expanded = event.currentTarget.open
     setOpen(expanded)
-    if (expanded && !result && !loading && inImage) void load()
+    if (expanded && !result && !loading && inImage && input) void load()
   }}>
-    <summary>字体匹配</summary>
+    <summary>字体匹配与字库{suggested.length > 0 && <small>推荐 {suggested.length} 款</small>}</summary>
     <div className="font-match-body">
+      {suggested.length > 0 && <ul className="online-fonts" aria-label="近似字体候选">
+        {suggested.map((face) => <li key={face.id}>
+          <div><strong>{face.name}</strong><small>{formatSize(face.size)} · 近似匹配</small></div>
+          <button className="button button-secondary" type="button" disabled={disabled || !!loading || !catalog || face.id === chosen?.family}
+            onClick={() => void add(face.id)}>{face.id === chosen?.family ? '已选用' : face.installed ? '选用' : '下载并选用'}</button>
+        </li>)}
+      </ul>}
       {inImage && <div className="font-match-actions">
         <span>近似匹配</span>
         <button type="button" className="button button-secondary" onClick={() => void load()} disabled={disabled || Boolean(loading) || !input}>生成候选</button>
@@ -215,6 +251,8 @@ export default function FontMatching({ draftId, editId, text, chosen, layout, te
             {manualFace.weights.map((weight) => <option key={weight}>{weight}</option>)}
           </select></label>
           {manualMissing.length > 0 && <p>所选字体缺少「{manualMissing.slice(0, 8).join('、')}」{manualMissing.length > 8 ? '等字' : ''}。</p>}
+          {manualFace.source !== 'bundled' && <button type="button" className="text-button" disabled={disabled || !!loading}
+            onClick={() => void remove(manualFace)}>移除此字体</button>}
           {!input && <p>输入新文字后即可预览。</p>}
           <button className="button button-secondary" type="button" disabled={!ready || disabled || Boolean(loading) || !input} onClick={() => void load(manual)}>
             {loading === 'manual' ? '正在预览…' : '预览指定字体'}
@@ -279,8 +317,7 @@ export default function FontMatching({ draftId, editId, text, chosen, layout, te
           </> : <p>这个范围内没有匹配的在线字体。</p>)}
         </section>}
       </div>}
-      {result && <>
-        {previewKey !== current && <p>文案或文字设置已调整，重新生成可更新预览。</p>}
+      {result && previewKey === current && <>
         <figure className="font-original">
           <img src={`data:image/png;base64,${result.original}`} alt="原文字局部" />
           <figcaption>原文字</figcaption>

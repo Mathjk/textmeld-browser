@@ -1,5 +1,5 @@
 const root = new URL('./', self.registration.scope)
-const cacheName = 'textmeld-browser-shell-v1.4.2-' + root.pathname
+const cacheName = 'textmeld-browser-shell-__BUILD__-' + root.pathname
 const url = (file) => new URL(file, root).href
 
 self.addEventListener('install', (event) => {
@@ -30,7 +30,11 @@ self.addEventListener('fetch', (event) => {
   const relative = event.request.url.slice(root.href.length)
   if (relative.startsWith('models/')) return
   if (event.request.mode === 'navigate') {
-    event.respondWith(fetch(event.request).catch(async () => (await caches.match(root.href)) || Response.error()))
+    if (!['', 'index.html'].includes(relative.split('?')[0])) return
+    event.respondWith((async () => {
+      const cache = await caches.open(cacheName)
+      return (await cache.match(root.href)) || fetch(event.request)
+    })())
     return
   }
   if (!/^(assets\/|runtime\/|icon-|manifest\.webmanifest|model-files\.json|google-fonts-catalog\.json)/.test(relative)) return
@@ -39,7 +43,7 @@ self.addEventListener('fetch', (event) => {
     const cached = await cache.match(event.request.url, { ignoreVary: true })
     if (cached) return cached
     const response = await fetch(event.request)
-    if (response.ok) await cache.put(event.request, response.clone())
+    if (response.ok) await cache.put(event.request, response.clone()).catch(() => {})
     return response
   })())
 })

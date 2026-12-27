@@ -1,6 +1,6 @@
-import type { TextOrientation } from '../drafts'
+import type { LayoutChoice, TextOrientation } from '../drafts'
 
-export const inkRevision = 2
+export const inkRevision = 3
 
 export type Box = { x: number; y: number; width: number; height: number }
 export type Letter = { text: string; position: number; left: number; right: number }
@@ -21,13 +21,15 @@ export type Prepared = {
   orientation: TextOrientation
   candidates: string[]
   softness: number
+  bold?: boolean
 }
 export type Typeface = { key: string; weight: number; binary?: ArrayBuffer; serif?: boolean; variable?: boolean }
-export type RenderOptions = { text: string; font: Typeface; spacing?: number; texture?: boolean }
+export type RenderOptions = { text: string; font: Typeface; layout?: LayoutChoice; texture?: boolean }
 export type Output = { patch: Blob; preview: Blob; softened: boolean }
 
 export type WorkerActions = {
-  prepare: { image: Blob; mask: Blob; orientation: TextOrientation }
+  detect: { image: Blob }
+  prepare: { image: Blob; mask: Blob; crop: Box; orientation: TextOrientation; manual?: boolean }
   render: { prepared: Prepared; options: RenderOptions }
   sample: { options: RenderOptions }
 }

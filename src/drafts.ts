@@ -1,30 +1,40 @@
-import type { Mode, ProviderSelection } from './api'
-import type { Mark, SourceImage } from './image'
-
-export type DraftEdit = {
-  id: string
-  text: string
-  marks: Mark[]
-  original: string
-  mode: Mode
-  providers: ProviderSelection
-  state: 'applied'
-  font: FontChoice | null
-  layout: LayoutChoice | null
-  layout_reference?: string
-  preparation_refresh_available?: boolean
-  orientation?: TextOrientation
-  texture?: boolean
-  texture_status?: TextureStatus | null
-  reused_background?: boolean
-}
+import type { Mark } from './image'
+import type { Prepared } from './browser/types'
 
 export type FontChoice = { family: string; weight: number }
-export type LayoutChoice = { spacing: number; mode?: 'natural' }
+export type LayoutChoice = {
+  spacing: number
+  mode?: 'natural'
+  color?: string
+  scale?: number
+  x?: number
+  y?: number
+  align?: 'left' | 'center' | 'right'
+}
 export type TextOrientation = 'horizontal' | 'vertical' | 'clockwise' | 'counterclockwise'
-export type TextureStatus = 'applied' | 'similar' | 'unchanged'
-export type TexturePreview = { original: string; normal: string; matched: string; status: TextureStatus }
-export type TextStyle = { font?: FontChoice; layout?: LayoutChoice; orientation?: TextOrientation; texture?: boolean }
+export type Form = {
+  selected?: string
+  text: string
+  marks: Mark[]
+  orientation: TextOrientation
+  layout?: LayoutChoice
+  font?: FontChoice
+  texture?: boolean
+  eraseOnly?: boolean
+  manual?: boolean
+}
+export type Edit = {
+  // Keep the original IndexedDB record format for projects created in 1.4.
+  view: Omit<Form, 'selected' | 'font' | 'layout'> & {
+    id: string
+    original: string
+    font?: FontChoice | null
+    layout?: LayoutChoice | null
+    providers?: { render: string }
+  }
+  prepared: Prepared
+  patch: Blob
+}
 export type FontFace = {
   id: string; label: string; style: string; weights: number[]; aliases?: string[]; missing?: string[]
   source: 'bundled' | 'upload' | 'download'; default_weight: number | null
@@ -39,79 +49,41 @@ export type FontCatalog = { fonts: FontFace[]; online: OnlineFont[]; online_tota
 export type FontPreviews = FontCatalog & { original: string; match: 'approximate'; candidates: FontCandidate[] }
 export type AddedFont = FontCatalog & { added_id: string }
 
-export type Draft = {
-  draft_id: string
-  version: number
-  edits: DraftEdit[]
-  pending_task_id: string | null
-  pending_operation_id: string | null
-  last_operation_id: string | null
-  last_edit_id: string | null
-  result_url: string | null
-}
-
-export type PendingEdit = { operationId: string; taskId?: string; refreshBackground?: boolean }
-
-export type SavedDraft = {
-  image: SourceImage
-  draftId?: string
-  selected?: string
-  marks: Mark[]
-  text: string
-  font?: FontChoice
-  layout?: LayoutChoice
-  orientation?: TextOrientation
-  texture?: boolean
-  pending?: PendingEdit
-}
-
-export function newOperation(): string {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
-
-export { getDraft, createDraft, applyEdit, previewFonts, previewTexture, removeEdit, removeDraft, scan } from './browser/draft-store'
-export { getFontCatalog, searchOnlineFonts, previewFontSample, uploadFont, downloadFont } from './browser/fonts'
-
-function openDraftDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('textmeld-browser-editor', 1)
-    request.onupgradeneeded = () => request.result.createObjectStore('drafts')
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(request.error)
-  })
-}
-
-export async function readSavedDraft(): Promise<SavedDraft | undefined> {
-  const db = await openDraftDatabase()
+const preferenceKey = 'textmeld.providers.v1'
+export function defaultFont() {
   try {
-    return await new Promise((resolve, reject) => {
-      const request = db.transaction('drafts').objectStore('drafts').get('active')
-      request.onsuccess = () => resolve(request.result)
-      request.onerror = () => reject(request.error)
-    })
-  } finally {
-    db.close()
+    const stored = JSON.parse(localStorage.getItem(preferenceKey) ?? 'null')
+    return stored?.render === 'pillow-serif' ? 'system-serif' : 'auto'
+  } catch { return 'auto' }
+}
+
+export function rememberFont(serif: boolean) {
+  localStorage.setItem(preferenceKey, JSON.stringify({ ocr: 'local', inpaint: 'local', render: serif ? 'pillow-serif' : 'pillow' }))
+}
+
+export function initialForm(): Form {
+  const font = defaultFont() === 'system-serif' ? { family: 'system-serif', weight: 400 } : undefined
+  return { text: '', marks: [], orientation: 'horizontal', font }
+}
+
+export function editForm({ view }: Edit): Form {
+  return {
+    selected: view.id, text: view.text, marks: view.marks, orientation: view.orientation ?? 'horizontal',
+    font: view.font ?? (view.providers?.render === 'pillow-serif' ? { family: 'system-serif', weight: 400 } : undefined),
+    layout: view.layout ?? undefined, texture: view.texture, eraseOnly: view.eraseOnly, manual: view.manual,
   }
 }
 
-let writes = Promise.resolve()
+export function selectionKey(form: Form) {
+  return JSON.stringify([form.marks, form.orientation, !!form.manual])
+}
 
-export function saveDraftLocally(value?: SavedDraft) {
-  const write = writes.then(async () => {
-    const db = await openDraftDatabase()
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const transaction = db.transaction('drafts', 'readwrite')
-        const store = transaction.objectStore('drafts')
-        if (value) store.put(value, 'active')
-        else store.delete('active')
-        transaction.oncomplete = () => resolve()
-        transaction.onabort = () => reject(transaction.error)
-      })
-    } finally {
-      db.close()
-    }
-  })
-  writes = write.catch(() => {})
-  return write
+export function renderKey(form: Form) {
+  const layout = form.layout
+  const style = form.eraseOnly ? null : [
+    form.text.trim(), form.font?.family, form.font?.weight, !!form.texture,
+    layout?.spacing ?? 0, layout?.mode, layout?.color, layout?.scale ?? 100,
+    layout?.x ?? 0, layout?.y ?? 0, layout?.align ?? 'left',
+  ]
+  return JSON.stringify([selectionKey(form), style])
 }

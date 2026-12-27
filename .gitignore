@@ -2,3 +2,7 @@ node_modules/
 dist/
 .env
 public/runtime/
+.tmp/
+test-results/
+playwright-report/
+release/

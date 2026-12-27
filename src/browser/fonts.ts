@@ -1,7 +1,7 @@
 import type { AddedFont, FontCatalog, FontChoice, FontFace as FontFaceView, FontScript, OnlineFontPage } from '../drafts'
 import type { Typeface } from './types'
 import { siteBase, vision } from './runtime'
-import { change, list, read } from './storage'
+import { change, keys, read, summaries } from './storage'
 
 type Asset = { filename: string; size: number; blob: string }
 type Entry = { id: string; label: string; aliases: string[]; category: string; subsets: string[]; font: Asset; license: Asset }
@@ -116,16 +116,19 @@ const normalized = (value: string) => value.normalize('NFKD').toLowerCase().repl
 const toHex = (buffer: ArrayBuffer) => [...new Uint8Array(buffer)].map((n) => n.toString(16).padStart(2, '0')).join('')
 
 export async function getFontCatalog(text: string, signal?: AbortSignal): Promise<FontCatalog> {
-  const [fonts, online] = await Promise.all([list<Stored>('fonts'), getCatalogue().catch(() => undefined)])
+  const [fonts, online] = await Promise.all([
+    summaries<Stored, FontFaceView>('fonts', ({ face, binary }) => ({ ...face, missing: missing(binary, text) })),
+    getCatalogue().catch(() => undefined),
+  ])
   signal?.throwIfAborted()
-  return { fonts: [...systems, ...fonts.map(({ face, binary }) => ({ ...face, missing: missing(binary, text) }))],
+  return { fonts: [...systems, ...fonts],
     online: [], online_total: online?.fonts.length, max_font_bytes: uploadLimit }
 }
 
 export async function searchOnlineFonts(query: string, script: FontScript, page: number, signal?: AbortSignal): Promise<OnlineFontPage> {
-  const [source, local] = await Promise.all([getCatalogue(), list<Stored>('fonts')])
+  const [source, local] = await Promise.all([getCatalogue(), keys('fonts')])
   signal?.throwIfAborted()
-  const stored = new Set(local.map(({ face }) => face.id))
+  const stored = new Set(local)
   const parts = query.trim().split(/\s+/u).map(normalized).filter(Boolean)
   const wanted = normalized(query), scriptKeys = script === 'all' ? undefined : scripts[script]
   const results = source.fonts.flatMap((entry) => {
@@ -147,8 +150,8 @@ export async function searchOnlineFonts(query: string, script: FontScript, page:
 }
 
 export async function namedCandidates(ids: string[]) {
-  const [source, local] = await Promise.all([getCatalogue(), list<Stored>('fonts')])
-  const cached = new Set(local.map(({ face }) => face.id))
+  const [source, local] = await Promise.all([getCatalogue(), keys('fonts').catch(() => [])])
+  const cached = new Set(local)
   return ids.flatMap((id) => {
     const entry = source.fonts.find((item) => item.id === id)
     return entry ? [{ id, name: entry.label, size: entry.font.size, installed: cached.has(id) }] : []
@@ -169,14 +172,19 @@ async function saveFont(id: string, label: string, alias: string[], style: strin
     const variable = Boolean(table(data, 'fvar'))
     const weightData = table(data, 'OS/2')
     const weight = weightData && weightData.byteLength >= 6 ? weightData.getUint16(4) || 400 : 400
-    const files = await list<Stored>('fonts')
-    if (files.length >= 48 || files.reduce((sum, item) => sum + item.binary.byteLength, binary.byteLength) > storedLimit)
+    const files = await summaries<Stored, number>('fonts', (item) => item.binary.byteLength)
+    if (files.length >= 48 || files.reduce((sum, item) => sum + item, binary.byteLength) > storedLimit)
       throw new Error('此浏览器的字体库已达容量上限。')
     await change<Stored>('fonts', id, (current) => current ?? { face: { id, label, aliases: alias, style, source,
       weights: variable ? [100, 200, 300, 400, 500, 600, 700, 800, 900] : [weight], default_weight: variable ? 400 : weight },
       binary, variable, license })
   }
   return { ...(await getFontCatalog(text)), added_id: id }
+}
+
+export async function removeFont(id: string) {
+  if (systems.some((face) => face.id === id)) return
+  await change<Stored>('fonts', id, () => undefined)
 }
 
 export async function uploadFont(file: File, text: string, signal: AbortSignal) {
@@ -191,7 +199,10 @@ export async function uploadFont(file: File, text: string, signal: AbortSignal) 
 
 async function fetchFontAsset(source: Catalogue, entry: Entry, asset: Asset, signal: AbortSignal) {
   const url = 'https://raw.githubusercontent.com/google/fonts/' + source.revision + '/ofl/' + entry.id + '/' + encodeURIComponent(asset.filename)
-  const response = await fetch(url, { signal })
+  const response = await fetch(url, { signal, referrerPolicy: 'no-referrer' }).catch(() => {
+    signal.throwIfAborted()
+    throw new Error('无法连接到字体源。可使用本地字体或导入 TTF、OTF 文件。')
+  })
   if (!response.ok) throw new Error('字体源暂时无法下载。可改用已保存或上传的字体。')
   const bytes = await response.arrayBuffer()
   if (bytes.byteLength !== asset.size) throw new Error('下载的文件未通过校验。')

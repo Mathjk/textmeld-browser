@@ -1,0 +1,23 @@
+.font-match-body { display: grid; gap: 8px; padding-top: 8px; color: var(--muted); }
+.font-match-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+.font-original { display: grid; gap: 3px; margin: 0; }
+.font-original img, .font-candidate img, .font-manual-preview img { display: block; width: 100%; height: 56px; object-fit: contain; background: var(--panel); border-radius: 4px; }
+.font-candidates { display: grid; gap: 5px; list-style: none; padding: 0; margin: 0; }
+.font-candidate { display: grid; gap: 2px; width: 100%; text-align: left; background: white; border: 1px solid var(--border); border-radius: 6px; color: var(--ink); padding: 5px; }
+.font-candidate[aria-pressed='true'] { border-color: var(--accent); background: var(--tint); }
+.font-candidate small { color: var(--muted); }
+.font-manual { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.font-manual label { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.font-manual select, .font-manual input { min-width: 0; min-height: 34px; border: 1px solid var(--border); border-radius: 6px; background: white; color: var(--ink); padding-inline: 6px; }
+.font-manual select { max-width: 63%; }
+.font-manual .font-search-label { display: grid; justify-content: stretch; }
+.font-search-status { font-size: 12px; }
+.font-manual-preview { display: grid; gap: 5px; margin: 0; padding: 5px; border: 1px solid var(--border); border-radius: 6px; }
+.font-add-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; }
+.online-font-picker { display: grid; gap: 6px; }
+.font-pagination span { font-variant-numeric: tabular-nums; }
+.online-fonts { display: grid; list-style: none; margin: 0; padding: 0; }
+.online-fonts li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 7px; padding: 6px 0; border-top: 1px solid var(--border); }
+.online-fonts strong { display: block; color: var(--ink); overflow-wrap: anywhere; }
+.online-fonts small { display: block; }
+.online-fonts a { color: var(--accent-dark); }

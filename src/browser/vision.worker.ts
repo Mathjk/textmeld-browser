@@ -486,20 +486,53 @@ function recommend(letters: Letter[], ink: Uint8Array, width: number, height: nu
   }).sort((a, b) => a.score - b.score).slice(0, 3).map(({ id }) => id)
 }
 
-async function prepare({ image, mask, orientation }: WorkerActions['prepare']): Promise<Prepared> {
-  const source = await decode(image)
+async function findText(image: Blob) {
+  const bitmap = await createImageBitmap(image)
+  try {
+    const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height))
+    const probe = canvas(Math.round(bitmap.width * scale) || 1, Math.round(bitmap.height * scale) || 1)
+    probe.draw.drawImage(bitmap, 0, 0, probe.image.width, probe.image.height)
+    const quads = await detect(probe.image)
+    return quads.map(rectangle).map((line) => {
+      const x = Math.max(0, Math.floor(line.x / scale)), y = Math.max(0, Math.floor(line.y / scale))
+      return { x, y, width: Math.min(bitmap.width, Math.ceil((line.x + line.width) / scale)) - x,
+        height: Math.min(bitmap.height, Math.ceil((line.y + line.height) / scale)) - y }
+    }).filter((b) => b.width > 4 && b.height > 4)
+      .sort((a, b) => a.y - b.y || a.x - b.x).slice(0, 120)
+  } finally { bitmap.close() }
+}
+
+// Estimate the stroke width from horizontal and vertical runs. Ignore long
+// runs along the stroke and tiny specks at its ends.
+function looksBold(core: Uint8Array, width: number, height: number, size: number, han: boolean) {
+  if (size < 17) return false
+  const runs: number[] = []
+  function sample(lines: number, length: number, step: number, pitch: number) {
+    for (let line = 0; line < lines; line++) {
+      let run = 0
+      for (let n = 0; n <= length; n++) {
+        if (n < length && core[line * pitch + n * step]) { run++; continue }
+        if (run && run < size * 0.34) runs.push(run)
+        run = 0
+      }
+    }
+  }
+  sample(height, width, 1, width)
+  sample(width, height, width, 1)
+  runs.sort((a, b) => a - b)
+  return runs.length > 15 && runs[Math.floor(runs.length * 0.5)] / size >= (han ? 0.105 : 0.175)
+}
+
+async function prepare({ image, mask, crop, orientation, manual }: WorkerActions['prepare']): Promise<Prepared> {
+  const bitmap = await createImageBitmap(image, crop.x, crop.y, crop.width, crop.height)
+  const source = canvas(crop.width, crop.height)
+  source.draw.drawImage(bitmap, 0, 0)
+  bitmap.close()
   const selection = await decode(mask)
-  const { width, height } = source.image
-  if (selection.image.width !== width || selection.image.height !== height) throw new Error('选区尺寸与原图不一致。')
-  const maskData = pixels(selection).data
-  const selected = bounding(Uint8Array.from({ length: width * height }, (_, i) => maskData[4 * i]), width, height)
-  const pad = Math.min(110, Math.max(25, Math.floor(Math.max(selected.width, selected.height) / 6)))
-  const x = Math.max(0, selected.x - pad), y = Math.max(0, selected.y - pad)
-  const crop = { x, y, width: Math.min(width, selected.x + selected.width + pad) - x,
-    height: Math.min(height, selected.y + selected.height + pad) - y }
-  const working = align(source.image, crop, orientation)
-  const chosen = align(selection.image, crop, orientation)
-  const originalImage = await align(source.image, crop, 'horizontal').image.convertToBlob()
+  const local = { ...crop, x: 0, y: 0 }
+  const working = align(source.image, local, orientation)
+  const chosen = align(selection.image, local, orientation)
+  const originalImage = await source.image.convertToBlob()
   const color = cv.matFromImageData(pixels(working))
   const maskPixels = pixels(chosen).data
   const allowed = cv.matFromArray(color.rows, color.cols, cv.CV_8UC1,
@@ -508,6 +541,24 @@ async function prepare({ image, mask, orientation }: WorkerActions['prepare']): 
   let flat: cv.Mat | undefined
   let flatMask: cv.Mat | undefined
   try {
+    if (manual) {
+      const width = color.cols, height = color.rows
+      const erase = Uint8Array.from(allowed.data)
+      const ink = bounding(erase, width, height)
+      if (erase.every(Boolean)) throw new Error('请在选区周围留出可供修补的背景。')
+      const corners = rect(0, 0, width - 1, height - 1)
+      const target = rect(0, 0, crop.width - 1, crop.height - 1)
+      const offset = orientation === 'clockwise' ? 1 : orientation === 'counterclockwise' ? 3 : 0
+      const physical = corners.map((_, i) => target[(i + offset) % 4]) as Quad
+      const background = await repairBackground(color, erase, undefined)
+      const sample = pixels(await decode(background)).data
+      const at = ((ink.y + Math.floor(ink.height / 2)) * width + ink.x + Math.floor(ink.width / 2)) * 4
+      const dark = sample[at] * .299 + sample[at + 1] * .587 + sample[at + 2] * .114 < 128
+      return { crop, originalImage, background, erase, matrix: matrix(corners, physical), plane: { width, height },
+        ink, color: dark ? [255, 255, 255] : [30, 30, 30], original: '', letters: [], inkRevision, orientation,
+        candidates: [], softness: 0 }
+    }
+
     const lines = (await detect(working.image)).map((quad) => ({ quad, count: hits(allowed, quad) }))
       .filter((line) => line.count >= 6).sort((a, b) => b.count - a.count)
     if (!lines.length) throw new Error('选区内未识别到文字，请缩小到一行或一列重试。')
@@ -582,10 +633,11 @@ async function prepare({ image, mask, orientation }: WorkerActions['prepare']): 
     const glyphSlots = vertical ? [] : measuredSlots(letters, extracted.core, plane.width, plane.height, extracted.ink.height)
     const foreground = nativeForeground(color, matrix(dst, quad), plane.width, plane.height, extracted)
     const background = await repairBackground(flat, extracted.erase, extracted.uniform)
-    const physical = quad.map((p) => orientation === 'clockwise' ? { x: crop.width - p.y, y: p.x }
-      : orientation === 'counterclockwise' ? { x: p.y, y: crop.height - p.x } : p) as Quad
+    const physical = quad.map((p) => orientation === 'clockwise' ? { x: crop.width - 1 - p.y, y: p.x }
+      : orientation === 'counterclockwise' ? { x: p.y, y: crop.height - 1 - p.x } : p) as Quad
     return { crop, originalImage, background, erase: extracted.erase, matrix: matrix(dst, physical), plane,
       ink: extracted.ink, color: foreground, original, letters, glyphSlots, inkRevision, orientation,
+      bold: looksBold(extracted.core, plane.width, plane.height, vertical ? extracted.ink.width : extracted.ink.height, /\p{Script=Han}/u.test(original)),
       candidates: recommend(letters, extracted.core, plane.width, plane.height, vertical), softness: extracted.softness }
   } finally {
     color.delete(); allowed.delete(); flat?.delete(); flatMask?.delete()
@@ -606,8 +658,15 @@ async function fontFamily(font: Typeface) {
 
 function typeGlyphs(draw: OffscreenCanvasRenderingContext2D, prepared: Prepared, options: RenderOptions, family: string) {
   const { ink } = prepared
-  const color = 'rgb(' + prepared.color.join(',') + ')'
+  const layout = options.layout
+  const spacing = layout?.mode === 'natural' ? undefined : layout?.spacing ?? 0
+  const color = layout?.color ?? 'rgb(' + prepared.color.join(',') + ')'
   const text = options.text
+  const scale = (layout?.scale ?? 100) / 100
+  const cx = ink.x + ink.width / 2, cy = ink.y + ink.height / 2
+  draw.translate(cx, cy)
+  draw.scale(scale, scale)
+  draw.translate(-cx, -cy)
   const characters = Array.from(text)
   draw.fillStyle = color
   draw.textBaseline = 'alphabetic'
@@ -620,11 +679,10 @@ function typeGlyphs(draw: OffscreenCanvasRenderingContext2D, prepared: Prepared,
     measure(Math.max(4, height * 0.92))
     draw.textBaseline = 'middle'
     draw.textAlign = 'center'
-    const pitch = Math.max(height, ink.height / characters.length + (options.spacing ?? 0))
+    const pitch = Math.max(height * 0.68, ink.height / characters.length + (spacing ?? 0))
     for (let n = 0; n < characters.length; n++) {
       const position = ink.y + ink.height / 2 + pitch * (n - (characters.length - 1) / 2)
-      if (position >= height / 2 && position <= prepared.plane.height - height / 2)
-        draw.fillText(characters[n], ink.x + ink.width / 2, position, ink.width)
+      draw.fillText(characters[n], ink.x + ink.width / 2, position, ink.width)
     }
     return
   }
@@ -632,10 +690,17 @@ function typeGlyphs(draw: OffscreenCanvasRenderingContext2D, prepared: Prepared,
   const size = Math.max(4, ink.height ** 2 / Math.max(1, metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent))
   const fitted = measure(size)
   const baseline = ink.y + ink.height - fitted.actualBoundingBoxDescent
-  if (options.spacing !== undefined && usesOriginalPositions(prepared.original, text)) {
-    spacedGlyphs(draw, prepared, characters, baseline, options.spacing)
+  if (spacing !== undefined && usesOriginalPositions(prepared.original, text)) {
+    spacedGlyphs(draw, prepared, characters, baseline, spacing)
   } else {
-    draw.fillText(text, ink.x + Math.max(0, fitted.actualBoundingBoxLeft), baseline, Math.max(1, ink.width))
+    // Fit the visible ink rather than the full advance, including side bearings.
+    const width = Math.max(1, fitted.actualBoundingBoxLeft + fitted.actualBoundingBoxRight)
+    const factor = Math.min(1, ink.width / width)
+    const spare = ink.width - width * factor
+    const offset = layout?.align === 'right' ? spare : layout?.align === 'center' ? spare / 2 : 0
+    draw.translate(ink.x + offset, baseline)
+    draw.scale(factor, 1)
+    draw.fillText(text, fitted.actualBoundingBoxLeft, 0)
   }
 }
 
@@ -679,30 +744,34 @@ function spacedGlyphs(draw: OffscreenCanvasRenderingContext2D, prepared: Prepare
 }
 
 async function render(prepared: Prepared, options: RenderOptions): Promise<Output> {
-  const family = await fontFamily(options.font)
   const { plane: { width, height }, crop } = prepared
-  const glyph = canvas(width, height)
-  const softened = Boolean(options.texture && prepared.softness > 0.32 && prepared.ink.height >= 12)
-  if (softened) glyph.draw.filter = 'blur(0.45px)'
-  typeGlyphs(glyph.draw, prepared, options, family)
-  const alpha = pixels(glyph).data
   const fill = await decode(prepared.background)
-  fill.draw.drawImage(glyph.image, 0, 0)
   const rgba = cv.matFromImageData(pixels(fill))
-  const mask = cv.matFromArray(height, width, cv.CV_8UC1,
-    Uint8Array.from(prepared.erase, (value, i) => Math.max(value, alpha[4 * i + 3])))
+  const mask = cv.matFromArray(height, width, cv.CV_8UC1, prepared.erase)
   const projected = warp(rgba, prepared.matrix, crop.width, crop.height)
   const projectedMask = warp(mask, prepared.matrix, crop.width, crop.height)
+  const data = new Uint8ClampedArray(projected.data)
   try {
-    const data = new Uint8ClampedArray(projected.data)
     for (let n = 0; n < projectedMask.data.length; n++) data[4 * n + 3] = projectedMask.data[n] >= 5 ? 255 : 0
-    const patch = surfaceFrom(data, crop.width, crop.height)
-    const preview = await decode(prepared.originalImage)
-    preview.draw.drawImage(patch.image, 0, 0)
-    return { patch: await patch.image.convertToBlob(), preview: await preview.image.convertToBlob(), softened }
   } finally {
     projected.delete(); projectedMask.delete(); rgba.delete(); mask.delete()
   }
+  const patch = surfaceFrom(data, crop.width, crop.height)
+  const softened = Boolean(options.text && options.texture && prepared.softness > 0.32 && prepared.ink.height >= 12)
+  if (options.text) {
+    // The detected planes are rotated rectangles. Draw glyphs directly in
+    // source pixels instead of resampling a rasterised glyph through OpenCV.
+    const family = await fontFamily(options.font)
+    const [a, c, e, b, d, f] = prepared.matrix
+    patch.draw.save()
+    patch.draw.setTransform(a, b, c, d, e + (options.layout?.x ?? 0), f + (options.layout?.y ?? 0))
+    if (softened) patch.draw.filter = 'blur(0.45px)'
+    typeGlyphs(patch.draw, prepared, options, family)
+    patch.draw.restore()
+  }
+  const preview = await decode(prepared.originalImage)
+  preview.draw.drawImage(patch.image, 0, 0)
+  return { patch: await patch.image.convertToBlob(), preview: await preview.image.convertToBlob(), softened }
 }
 
 async function sample(options: RenderOptions) {
@@ -724,6 +793,7 @@ context.onmessage = ({ data: { id, action, data } }) => {
       let result: unknown
       switch (action) {
         case 'load': await openResources(data.base); break
+        case 'detect': result = await findText(data.image); break
         case 'prepare': result = await prepare(data); break
         case 'render': result = await render(data.prepared, data.options); break
         case 'sample': result = await sample(data.options); break
